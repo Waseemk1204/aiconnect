@@ -6,9 +6,12 @@
 // `linkAllowed` tells the interface which links of an answer it may draw. A question may carry the files
 // the visitor attached, which reach the model as the account that answers reads them, and the images the site's
 // tools return reach a model that reads them unless the site sets `toolImages: false`. With `approval`, a call shows
-// its card in the turn's tool activity, which the site answers with `decide` (chatApproval.ts). The conversation is
-// kept for the rest of the tab's visit, so the next page of the site takes it back (savedConversation.ts). The kinds
-// of call the visitor approved and the classifier's blocks are kept until `reset` or the next page.
+// its card in the turn's tool activity, which the site answers with `decide` (chatApproval.ts), and a call handed to a
+// second person keeps its card until that person decides (cosignWatch.ts). An answer that fails after its tools ran
+// keeps their calls and results in the conversation, so the modules' Try again continues it from there and an action
+// they took, such as an order, does not run twice (chatRun.ts). The conversation is kept for the rest of the tab's
+// visit, so the next page of the site takes it back (savedConversation.ts). The kinds of call the visitor approved and
+// the classifier's blocks are kept until `reset` or the next page.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
@@ -20,7 +23,8 @@ import { UNKNOWN_READS } from '@tensorpass/aiconnect/attachments';
 import type { PreparedAttachment } from '@tensorpass/aiconnect/attachments';
 import { useAiConnect } from './AiConnectProvider.tsx';
 import type { ToolApproval } from './chatApproval.ts';
-import { allowCall, sendQuestion } from './chatRun.ts';
+import { allowCall, continueTurn, sendQuestion } from './chatRun.ts';
+import { useCosignWatch } from './cosignWatch.ts';
 import type { AnswerFailure, ChatApproval, SendContext } from './chatRun.ts';
 import { useConversationKey, useKeptConversation } from './useKeptConversation.ts';
 
@@ -39,6 +43,8 @@ export interface ToolActivity {
   decide?: (answer: ApprovalAnswer) => void;
   // Runs a blocked call once, the visitor having allowed it anyway. It is offered on the last turn alone.
   allowAnyway?: () => void;
+  // Withdraws the request of a call that waits for a second person, while the chat follows it (cosignWatch.ts).
+  withdraw?: () => void;
 }
 
 // A question as the visitor sends it: the text they typed or dictated and the files they attached.
@@ -61,8 +67,9 @@ export interface ChatTurn {
   // The answer was stopped before its end, by `stop` or by a question sent while it ran; `answer` keeps the
   // words written until then.
   stopped?: boolean;
-  // The answer failed; the hook's `error` says why while it is the last turn. A failed turn adds nothing to the
-  // conversation the model reads.
+  // The answer failed before any of its tools ran; the hook's `error` says why while it is the last turn. A failed
+  // turn adds nothing to the conversation the model reads. An answer that failed after its tools ran is no failed
+  // turn: the conversation keeps their calls and results, and the turn shows them.
   failed?: boolean;
 }
 
@@ -144,8 +151,32 @@ function useRunContext(options: UseAiChatOptions, chat: ChatState, left: RefObje
     activeGuardRef, approvalMemoryRef, setGuard, setTurns, setFailure, setBusy]);
 }
 
+// The runs a chat starts on the connection of that moment, unless the chat left the page: a question, and the last
+// turn continued. The session is read from the client when the question is sent, so a question kept while the wallet
+// connected the site goes out as soon as the client is connected.
+function useRuns(contextOf: (connection: SendContext['connection']) => SendContext, left: RefObject<boolean>) {
+  const { client } = useAiConnect();
+  const send = useCallback(async (question: string | AskedQuestion) => {
+    const connection = client.state;
+    const asked = typeof question === 'string' ? { text: question, attachments: [] } : question;
+    const text = asked.text.trim();
+    if (left.current || connection.status !== 'connected' || (!text && asked.attachments.length === 0)) {
+      return;
+    }
+    await sendQuestion({ ...asked, text }, contextOf(connection));
+  }, [client, contextOf, left]);
+  const continueLast = useCallback(async () => {
+    const connection = client.state;
+    if (!left.current && connection.status === 'connected') {
+      await continueTurn(contextOf(connection));
+    }
+  }, [client, contextOf, left]);
+  return { send, continueLast };
+}
+
 // The chat, with its conversation kept under `key` (useKeptConversation.ts), or under none when it is null. The
-// modules give a key of their own form.
+// modules give a key of their own form, and their Try again continues a turn whose tools ran before its answer failed
+// with `continueTurn`, which `useAiChat` leaves out.
 export function useChatKeptUnder(options: UseAiChatOptions, key: string | null) {
   const { system, guards } = options;
   const { client, state } = useAiConnect();
@@ -156,19 +187,8 @@ export function useChatKeptUnder(options: UseAiChatOptions, key: string | null) 
   const left = useLeftPage(stop);
   const { restored, forget } = useKeptConversation({ key, client, system, guards, transcript: transcriptRef,
     activeGuard: activeGuardRef, setGuard, setTurns, running: { turns, busy } });
-  const contextOf = useRunContext(options, chat, left);
-
-  // The session is read from the client when the question is sent, so a question kept while the
-  // wallet connected the site goes out as soon as the client is connected.
-  const send = useCallback(async (question: string | AskedQuestion) => {
-    const connection = client.state;
-    const asked = typeof question === 'string' ? { text: question, attachments: [] } : question;
-    const text = asked.text.trim();
-    if (left.current || connection.status !== 'connected' || (!text && asked.attachments.length === 0)) {
-      return;
-    }
-    await sendQuestion({ ...asked, text }, contextOf(connection));
-  }, [client, contextOf, left]);
+  const { send, continueLast } = useRuns(useRunContext(options, chat, left), left);
+  useCosignWatch(turns, setTurns, options.approval);
 
   const reset = useCallback(() => {
     abortRef.current?.abort();
@@ -181,17 +201,17 @@ export function useChatKeptUnder(options: UseAiChatOptions, key: string | null) 
     forget();
   }, [system, forget, abortRef, transcriptRef, activeGuardRef, approvalMemoryRef, setGuard, setTurns, setFailure]);
 
-  // Takes back the last turn when it failed before any text of its answer, so asking it again does not repeat it.
-  // The tool cards it shows go with it, since the question asked again runs its tools again.
+  // Takes back the last turn when it failed before any of its tools ran and shows no text of its answer, so asking
+  // it again does not repeat it. A turn whose tools ran keeps their calls and results in the conversation.
   const dropFailedTurn = useCallback(() => {
     setTurns((current) => {
       const last = current.at(-1);
-      return last && !last.answer ? current.slice(0, -1) : current;
+      return last?.failed && !last.answer ? current.slice(0, -1) : current;
     });
     setFailure(null);
   }, [setTurns, setFailure]);
 
-  return {
+  const aiChat = {
     turns, send, stop, reset, dropFailedTurn, busy, error: chat.failure?.text ?? null,
     refusal: chat.failure?.code ?? null,
     // The last answer's failure, whose `cause` the site logs and the visitor never sees.
@@ -203,8 +223,9 @@ export function useChatKeptUnder(options: UseAiChatOptions, key: string | null) 
     // The page took back the conversation an earlier page kept.
     restored,
   };
+  return { chat: aiChat, continueTurn: continueLast };
 }
 
 export function useAiChat(options: UseAiChatOptions) {
-  return useChatKeptUnder(options, useConversationKey('hook', options.system));
+  return useChatKeptUnder(options, useConversationKey('hook', options.system)).chat;
 }
