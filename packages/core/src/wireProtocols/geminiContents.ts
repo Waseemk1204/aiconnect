@@ -361,6 +361,19 @@ function readToolUse(body: GenerateBody): ToolUse {
 // would answer in free text and the app could not tell, so it is refused; the same enum in a JSON schema is taken.
 const ANSWER_TYPES = new Set(['text/plain', 'application/json']);
 
+// The texts of a list the request holds, none when the field is missing or null. Any other value is the app's
+// mistake: a string has no find, so it would throw a TypeError, a 500 the SDKs try again, instead of the 400 that
+// names the field.
+function textList(value: unknown, field: string): string[] {
+  if (value === undefined || value === null) {
+    return [];
+  }
+  if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {
+    throw invalidField(field, 'a list of texts');
+  }
+  return value;
+}
+
 // The single check of a request's fields: the generation settings the wallet cannot honour, each refused with a 400
 // where the answer would come back without what it asks, then the fields no list holds. The checks of a value come
 // first, since their message says what to ask instead.
@@ -373,7 +386,8 @@ function refuseUntakenConfig(raw: Record<string, unknown>): void {
     throw unsupported('several candidates per request');
   }
   // The wallet answers in text: an image or audio answer would come back as text, without its data.
-  const media = generation.responseModalities?.find((modality) => !TEXT_MODALITIES.has(modality));
+  const media = textList(generation.responseModalities, 'generationConfig.responseModalities')
+    .find((modality) => !TEXT_MODALITIES.has(modality));
   if (media) {
     throw unsupported(`answers in ${media.toLowerCase()}; ask for TEXT only`);
   }
